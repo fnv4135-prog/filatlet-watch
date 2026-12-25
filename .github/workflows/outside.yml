@@ -1,0 +1,71 @@
+name: Сторож снаружи
+
+# Not a workflow of this repository: it lives in a separate public one, where
+# GitHub Actions are free (here every run would eat a minute of the 2000 CI
+# has). There it is .github/workflows/outside.yml, see docs/server.md, step 11.
+# Nothing in it is secret: the address of the app; the bot key is in secrets.
+#
+# The server cannot say that it is switched off, so someone outside has to
+# look. One message when it goes down, one when it is back. What has been said
+# is kept in the cache, not taken from the result of the previous run: a run
+# whose message did not get through must not count as said. Nothing in the
+# cache (it is new, or GitHub did not give it) — nothing said yet.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: outside
+
+permissions:
+  actions: write   # to stay enabled, see the last step
+
+jobs:
+  look:
+    name: Открывается ли приложение
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      URL: https://test.filathlet.ru/health
+      GH_TOKEN: ${{ github.token }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Что уже сказано
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: said
+          key: said-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: said-
+      - id: look
+        name: Посмотреть, при промахе — ещё раз через минуту
+        run: |
+          look() { curl -fsS -m 15 -o /dev/null "$URL"; }
+          tell() {
+            [ -n "$TELEGRAM_BOT_TOKEN" ] || { echo "::warning::Нет ключа бота, сказать некому"; return 0; }
+            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" \
+              | curl -fsS -m 15 -o /dev/null --config - --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+                --data-urlencode "text=FILATLET: $1" || { echo "::warning::Telegram не принял сообщение, повтор в следующий раз"; return 0; }
+            echo "$2" >said; echo "new=yes" >>"$GITHUB_OUTPUT"
+          }
+          before=$(cat said 2>/dev/null || echo up)
+          if look || { sleep 60; look; }; then
+            [ "$before" != down ] || tell "приложение снова открывается снаружи." up
+            exit 0
+          fi
+          [ "$before" = down ] || tell "приложение не открывается снаружи, два раза подряд. Если от самого сервера сообщения не было, он, похоже, выключен или без сети: смотреть в панели хостера." down
+          echo "::error::$URL не открывается"
+          exit 1
+      - name: Запомнить сказанное
+        if: always() && steps.look.outputs.new == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: said
+          key: said-${{ github.run_id }}-${{ github.run_attempt }}
+      # In a repository without commits GitHub turns schedules off after 60
+      # days. Enabling the workflow again restarts that count.
+      - name: Не дать GitHub выключить сторожа
+        if: always()
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/outside.yml/enable"
